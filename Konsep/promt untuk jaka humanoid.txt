@@ -1,0 +1,40 @@
+
+NARAYAN HUMANOID READY
+ROBOT: NARAYAN  ID: NR-2C28CED8CBB0
+SSC  : baud 115200, servo ch 1, batas 1000-2000
+Ketik 'help' untuk daftar perintah.
+FACE : normal happy sad angry curious sleepy think
+GAZE : lookleft lookright center idle
+INFO : identity memory status wifi
+URMK : urmk.hello | urmk.info | urmk.auth <nonce_hex>
+SERVO: servo <pos> | servo center | do <wave|nod|shake|sweep|peek|droop|think>
+       servoch <1-32> | servolimit <min> <max> | servocenter <pos>
+       servoon | servooff | autogesture on|off | mode ai|manual
+SSC  : sscbaud <4800..115200> (sisi ESP32) | group <n> [kali] | groupstop
+       ssc <teks mentah>   contoh: ssc #1P1500T500
+RENAME: setname <nama> | setprofile <n> | setidle on|off
+WIFI : setwifi <ssid>|<password> , clearwifi
+LINK : pairkey , resetkey
+HELP : help
+
+
+
+
+=======================================
+pip install pyserial
+python narayan_humanoid_app.py
+
+=========================================
+
+
+
+
+
+py -3 narayan_humanoid_brain --robot 192.168.1.10 --otak ollama --model qwen2.5:1.5b
+
+py -3 narayan_humanoid_brain.py --robot 192.168.1.10 --otak ollama
+
+ py -3 jaka_brain.py --robot 192.168.1.12 --otak ollama --model qwen2.5:1.5b
+
+
+

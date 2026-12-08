@@ -1,0 +1,1434 @@
+/*
+  ==========================================
+     NARAYAN HUMANOID CORE v1.1
+     ESP32 + RTRobot Servo Controller (SSC)
+  ==========================================
+
+  v1.1: perintah 'ssc' diperpanjang (sampai 440 karakter) agar aplikasi PC bisa
+        menggerakkan banyak servo serempak (panel 32 channel). Buffer RX serial
+        dibesarkan dan I2C OLED dipercepat agar baris panjang tidak terpotong.
+        'ssc' kini ikut mati saat STOP/servooff. CATATAN: 'ssc' meneruskan teks
+        apa adanya sehingga TIDAK memakai batas servolimit; aplikasi PC yang
+        membatasi posisi.
+
+  Turunan dari NARAYAN VOLIOFUN INTEGRATED (versi robot beroda).
+  Bagian roda/relay/navigasi RSSI DIHAPUS, diganti driver servo humanoid:
+
+  - Wajah OLED 7 ekspresi (sama seperti versi sebelumnya)
+  - Identitas permanen di NVS + protokol @URMK (USB + WiFi TCP 7788 + UDP 7789)
+  - Driver RTRobot SSC lewat UART2 (teks ASCII, terbukti jalan di 115200)
+  - 1 servo interaksi (default channel 1) dengan batas aman + gerakan (gesture)
+  - Ekspresi terhubung ke gerakan servo (senang = melambai, sedih = menunduk, dst)
+  - PS4 (Bluepad32): mode AI dan mode MANUAL, menu OPTIONS, STOP darurat (SHARE)
+
+  WIRING
+    ESP32 GPIO16 (RX2) <- TX  controller SSC
+    ESP32 GPIO17 (TX2) -> RX  controller SSC
+    ESP32 GND          -- GND controller SSC   (WAJIB common)
+    OLED SDA=21, SCL=22
+    Daya servo dari TERMINAL BIRU SSC (4.2-7.2V), bukan dari ESP32.
+    Pin 5V dan USB-C SSC jangan dipakai bersamaan sebagai sumber daya CPU.
+
+  Library : Adafruit GFX, Adafruit SSD1306, Bluepad32 (board package
+            esp32_bluepad32). WiFi/Preferences bawaan core.
+  Board   : ESP32 DevKit (ESP32 klasik)
+  Ukuran  : Tools -> Partition Scheme -> "Huge APP (3MB No OTA/1MB SPIFFS)"
+  Tanpa PS4: set ENABLE_PS4 0 (library Bluepad32 tidak diperlukan).
+
+  KEAMANAN (jujur):
+  - Perintah yang menggerakkan servo atau mengubah konfigurasi HANYA lewat USB
+    dan PS4. Jalur WiFi hanya: info, verifikasi identitas, dan ganti wajah.
+  - Link Key bukan secure element; siapa pun dengan akses USB bisa membacanya.
+  - SSC TIDAK punya perintah "lepas torsi". Tombol STOP darurat hanya berhenti
+    mengirim perintah baru (servo menahan posisi). Untuk memutus tenaga, putuskan
+    daya terminal biru.
+  - Ini bukan safety controller. Atur batas servo (servolimit) sesuai mekanik.
+*/
+
+#define ENABLE_WIFI 1
+#define ENABLE_PS4  1
+
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Preferences.h>
+#include "mbedtls/md.h"
+#include "esp_system.h"
+
+#if ENABLE_PS4
+  #include <Bluepad32.h>
+#endif
+
+#if ENABLE_WIFI
+  #include <WiFi.h>
+  #include <WiFiUdp.h>
+  #include <lwip/sockets.h>
+  #include <errno.h>
+#endif
+
+// ---------- DISPLAY ----------
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+#define OLED_ADDRESS  0x3C
+#define OLED_SDA      21
+#define OLED_SCL      22
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+bool oledReady = false;
+
+// ---------- SSC (RTRobot Servo Controller) ----------
+#define SSC_RX_PIN 16     // ke TX controller
+#define SSC_TX_PIN 17     // ke RX controller
+#define SSC_DEFAULT_BAUD 115200
+#define SSC_MIN_INTERVAL_MS 40   // jeda minimal antar perintah
+
+// ---------- IDENTITAS ----------
+const char* DEFAULT_ROBOT_NAME = "Jaka";
+const char* FIRMWARE        = "HUMANOID v1.1";
+const char* PREF_NAMESPACE  = "narayan_h";
+const char* DEFAULT_PROFILE = "humanoid";
+const int   URMK_PROTO      = 1;
+
+String robotName = DEFAULT_ROBOT_NAME;
+String robotId = "";
+String deviceProfile = DEFAULT_PROFILE;
+String linkKeyHex = "";
+uint8_t linkKey[16];
+bool savedAutoIdle = true;
+Preferences robotPrefs;
+
+// ---------- JALUR KOMUNIKASI ----------
+enum Channel { CH_USB, CH_WIFI };
+const unsigned int LINE_MAX_LEN = 480;
+const uint16_t TCP_PORT = 7788;
+const uint16_t UDP_PORT = 7789;
+
+Print* out = &Serial;
+Channel currentChannel = CH_USB;
+String usbBuffer = "";
+
+#if ENABLE_WIFI
+WiFiServer tcpServer(TCP_PORT);
+WiFiClient tcpClient;
+WiFiUDP udp;
+String tcpBuffer = "";
+String wifiSsid = "";
+String wifiPass = "";
+bool wifiConfigured = false;
+bool serversStarted = false;
+unsigned long lastWifiTry = 0;
+#endif
+
+// ---------- MODE ROBOT ----------
+// (enum harus dideklarasikan SEBELUM fungsi pertama agar prototipe otomatis Arduino IDE valid)
+enum RobotMode { MODE_AI, MODE_MANUAL };
+RobotMode robotMode = MODE_AI;
+
+// ---------- EKSPRESI ----------
+enum Expression { NORMAL, HAPPY, SAD, ANGRY, CURIOUS, SLEEPY, THINKING };
+const char* EXPRESSION_NAMES[] = {"normal", "happy", "sad", "angry", "curious", "sleepy", "think"};
+Expression currentExpression = NORMAL;
+
+bool autoIdle = true;
+bool blinking = false;
+int gazeX = 0, gazeY = 0;
+int thinkFrame = 0;
+unsigned long lastBlink = 0, blinkStart = 0, nextBlink = 3000;
+unsigned long moodStart = 0, lastGaze = 0, gazeHoldUntil = 0;
+unsigned long lastAuth = 0, lastDisplay = 0;
+
+char msgText[22] = "";
+unsigned long msgUntil = 0;
+void setMsg(const char* s) {
+  strncpy(msgText, s, sizeof(msgText) - 1);
+  msgText[sizeof(msgText) - 1] = 0;
+  msgUntil = millis() + 1800;
+}
+
+// ---------- MODE ROBOT ----------
+const char* modeName() { return robotMode == MODE_AI ? "AI" : "MANUAL"; }
+
+// ==========================================
+// STATE SERVO / SSC
+// ==========================================
+uint32_t sscBaud = SSC_DEFAULT_BAUD;
+int svCh  = 1;        // channel SSC 1..32
+int svMin = 1000;     // batas aman (default sempit; lebarkan dengan servolimit)
+int svMax = 2000;
+int svCtr = 1500;
+int svPos = 1500;     // perintah terakhir yang dikirim
+bool servoEnabled = true;
+bool autoGesture = true;
+
+unsigned long lastSscSend = 0, lastSscOk = 0;
+uint32_t sscSent = 0, sscOkCount = 0;
+char sscPrev = 0;
+
+// ==========================================
+// UTILITAS
+// ==========================================
+String jsonEscape(const String& s) {
+  String o = "";
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c >= 32 && (uint8_t)c < 127) { o += c; }
+  }
+  return o;
+}
+
+String bytesToHex(const uint8_t* data, size_t len) {
+  const char* h = "0123456789abcdef";
+  String s = "";
+  for (size_t i = 0; i < len; i++) { s += h[data[i] >> 4]; s += h[data[i] & 0x0F]; }
+  return s;
+}
+
+int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+bool hexToBytes(const String& hex, uint8_t* outBuf, size_t len) {
+  if (hex.length() != len * 2) return false;
+  for (size_t i = 0; i < len; i++) {
+    int hi = hexVal(hex[i * 2]), lo = hexVal(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    outBuf[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool isHexString(const String& s) {
+  if (s.length() == 0) return false;
+  for (unsigned int i = 0; i < s.length(); i++) if (hexVal(s[i]) < 0) return false;
+  return true;
+}
+
+bool hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* msg, size_t msgLen, uint8_t result[32]) {
+  const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (info == NULL) return false;
+  return mbedtls_md_hmac(info, key, keyLen, msg, msgLen, result) == 0;
+}
+
+const char* channelName(Channel ch) { return ch == CH_USB ? "usb" : "wifi"; }
+
+// ==========================================
+// DRIVER SSC
+// ==========================================
+void sscBegin() {
+  Serial2.end();
+  Serial2.begin(sscBaud, SERIAL_8N1, SSC_RX_PIN, SSC_TX_PIN);
+}
+
+// Kirim satu servo. T = durasi gerak (ms) 100..9999. Posisi dibatasi svMin..svMax.
+bool sscMove(int pos, int timeMs) {
+  if (!servoEnabled) return false;
+  if (millis() - lastSscSend < SSC_MIN_INTERVAL_MS) return false;
+  pos = constrain(pos, svMin, svMax);
+  timeMs = constrain(timeMs, 100, 9999);
+  Serial2.print("#"); Serial2.print(svCh);
+  Serial2.print("P"); Serial2.print(pos);
+  Serial2.print("T"); Serial2.print(timeMs);
+  Serial2.print("\r\n");
+  svPos = pos;
+  sscSent++;
+  lastSscSend = millis();
+  return true;
+}
+
+// Baca balasan "OK" dari controller (bisa tanpa newline).
+void sscPoll() {
+  while (Serial2.available()) {
+    char c = (char)Serial2.read();
+    if (sscPrev == 'O' && c == 'K') { sscOkCount++; lastSscOk = millis(); }
+    sscPrev = c;
+  }
+}
+
+const char* sscStatusText() {
+  if (sscSent == 0) return "IDLE";
+  if (sscOkCount == 0) return "NO REPLY";
+  if (lastSscSend > lastSscOk && lastSscSend - lastSscOk > 1500) return "NO REPLY";
+  return "LINK OK";
+}
+
+// ==========================================
+// GERAKAN (GESTURE) NON-BLOCKING
+// delta = selisih dari posisi tengah (us), ms = durasi gerak
+// ==========================================
+struct GStep { int16_t delta; uint16_t ms; };
+struct Gesture { const char* name; const GStep* steps; uint8_t n; };
+
+const GStep G_WAVE[]    = {{300,350},{-300,350},{300,350},{-300,350},{0,400}};
+const GStep G_NOD[]     = {{200,300},{-100,300},{200,300},{0,300}};
+const GStep G_SHAKE[]   = {{250,200},{-250,200},{250,200},{-250,200},{0,250}};
+const GStep G_SWEEP[]   = {{-400,800},{400,1600},{0,800}};
+const GStep G_PEEK[]    = {{180,600},{180,900},{0,600}};
+const GStep G_DROOP[]   = {{-300,900},{-300,1500},{0,900}};
+const GStep G_THINKG[]  = {{120,700},{-120,700},{0,500}};
+const GStep G_IDLE[]    = {{70,500},{-70,500},{0,500}};
+
+const Gesture GESTURES[] = {
+  {"wave",  G_WAVE,   sizeof(G_WAVE)   / sizeof(GStep)},
+  {"nod",   G_NOD,    sizeof(G_NOD)    / sizeof(GStep)},
+  {"shake", G_SHAKE,  sizeof(G_SHAKE)  / sizeof(GStep)},
+  {"sweep", G_SWEEP,  sizeof(G_SWEEP)  / sizeof(GStep)},
+  {"peek",  G_PEEK,   sizeof(G_PEEK)   / sizeof(GStep)},
+  {"droop", G_DROOP,  sizeof(G_DROOP)  / sizeof(GStep)},
+  {"think", G_THINKG, sizeof(G_THINKG) / sizeof(GStep)},
+  {"idle",  G_IDLE,   sizeof(G_IDLE)   / sizeof(GStep)},
+};
+const int GESTURE_COUNT = sizeof(GESTURES) / sizeof(Gesture);
+const int GESTURE_MENU_COUNT = 7;       // "idle" tidak ditampilkan di menu
+const char* gestureMenuItems[] = {"wave", "nod", "shake", "sweep", "peek", "droop", "think"};
+
+// ekspresi -> gerakan (-1 = kembali ke tengah)
+const int8_t EXPR_GESTURE[] = {-1, 0, 5, 2, 4, 5, 6};
+
+int gestIdx = -1;
+uint8_t gestStep = 0;
+unsigned long gestNext = 0;
+unsigned long nextIdleMove = 15000;
+
+bool gestureBusy() { return gestIdx >= 0; }
+void stopGesture() { gestIdx = -1; }
+
+int findGesture(const String& name) {
+  for (int i = 0; i < GESTURE_COUNT; i++) if (name == GESTURES[i].name) return i;
+  return -1;
+}
+
+void startGesture(int idx) {
+  if (!servoEnabled || idx < 0 || idx >= GESTURE_COUNT) return;
+  gestIdx = idx;
+  gestStep = 0;
+  gestNext = 0;
+}
+
+void updateGesture() {
+  if (gestIdx < 0) return;
+  unsigned long now = millis();
+  if (now < gestNext) return;
+  const Gesture& g = GESTURES[gestIdx];
+  if (gestStep >= g.n) { gestIdx = -1; return; }
+  const GStep& s = g.steps[gestStep];
+  if (!sscMove(svCtr + s.delta, s.ms)) {
+    if (!servoEnabled) gestIdx = -1;
+    return;                              // coba lagi di putaran berikutnya
+  }
+  gestNext = now + s.ms + 40;
+  gestStep++;
+}
+
+// ==========================================
+// EKSPRESI
+// ==========================================
+void setExpression(Expression e, bool trusted) {
+  currentExpression = e;
+  moodStart = millis();
+  // Hanya sumber tepercaya (USB / PS4) yang boleh menggerakkan servo.
+  if (trusted && autoGesture && servoEnabled && robotMode == MODE_AI) {
+    int g = EXPR_GESTURE[e];
+    if (g >= 0) startGesture(g);
+    else { stopGesture(); sscMove(svCtr, 700); }
+  }
+}
+
+void setMode(RobotMode m) {
+  stopGesture();
+  robotMode = m;
+  if (m == MODE_AI) { currentExpression = HAPPY; setMsg("AI MODE"); }
+  else { currentExpression = CURIOUS; setMsg("MANUAL MODE"); }
+  moodStart = millis();
+}
+
+// ==========================================
+// IDENTITAS & NVS
+// ==========================================
+void buildRobotId() {
+  uint64_t chipId = ESP.getEfuseMac();
+  char b[20];
+  snprintf(b, sizeof(b), "NR-%04X%08X", (uint16_t)(chipId >> 32), (uint32_t)chipId);
+  robotId = String(b);
+}
+
+void generateLinkKey() {
+  for (int i = 0; i < 16; i++) linkKey[i] = (uint8_t)(esp_random() & 0xFF);
+  linkKeyHex = bytesToHex(linkKey, 16);
+  robotPrefs.putString("link_key", linkKeyHex);
+}
+
+void loadLinkKey() {
+  linkKeyHex = robotPrefs.getString("link_key", "");
+  if (!hexToBytes(linkKeyHex, linkKey, 16)) generateLinkKey();
+}
+
+void loadRobotIdentity() {
+  robotPrefs.begin(PREF_NAMESPACE, false);
+
+  robotName = robotPrefs.getString("robot_name", DEFAULT_ROBOT_NAME);
+  robotName.trim();
+  if (robotName.length() == 0) { robotName = DEFAULT_ROBOT_NAME; robotPrefs.putString("robot_name", robotName); }
+
+  buildRobotId();
+  if (robotPrefs.getString("device_id", "") != robotId) robotPrefs.putString("device_id", robotId);
+
+  deviceProfile = robotPrefs.getString("profile", DEFAULT_PROFILE);
+  if (deviceProfile.length() == 0) { deviceProfile = DEFAULT_PROFILE; robotPrefs.putString("profile", deviceProfile); }
+
+  savedAutoIdle = robotPrefs.getBool("auto_idle", true);
+  autoIdle = savedAutoIdle;
+  autoGesture = robotPrefs.getBool("auto_gest", true);
+
+  sscBaud = robotPrefs.getUInt("ssc_baud", SSC_DEFAULT_BAUD);
+  svCh  = robotPrefs.getInt("sv_ch", 1);
+  svMin = robotPrefs.getInt("sv_min", 1000);
+  svMax = robotPrefs.getInt("sv_max", 2000);
+  svCtr = robotPrefs.getInt("sv_ctr", 1500);
+  if (svCh < 1 || svCh > 32) svCh = 1;
+  if (svMin < 500 || svMax > 2500 || svMin >= svMax) { svMin = 1000; svMax = 2000; }
+  svCtr = constrain(svCtr, svMin, svMax);
+  svPos = svCtr;
+
+  loadLinkKey();
+
+#if ENABLE_WIFI
+  wifiSsid = robotPrefs.getString("wifi_ssid", "");
+  wifiPass = robotPrefs.getString("wifi_pass", "");
+  wifiConfigured = wifiSsid.length() > 0;
+#endif
+}
+
+bool saveRobotName(String n) {
+  n.trim();
+  if (n.length() == 0 || n.length() > 16) return false;
+  for (unsigned int i = 0; i < n.length(); i++) if ((uint8_t)n[i] < 32 || (uint8_t)n[i] > 126) return false;
+  if (robotPrefs.putString("robot_name", n) == 0) return false;
+  robotName = n;
+  return true;
+}
+
+bool saveDeviceProfile(String p) {
+  p.trim(); p.toLowerCase();
+  if (p.length() == 0 || p.length() > 16) return false;
+  for (unsigned int i = 0; i < p.length(); i++) {
+    char c = p[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+  }
+  if (robotPrefs.putString("profile", p) == 0) return false;
+  deviceProfile = p;
+  return true;
+}
+
+bool saveAutoIdleSetting(bool en) {
+  if (robotPrefs.putBool("auto_idle", en) == 0) return false;
+  savedAutoIdle = en;
+  autoIdle = en;
+  if (en) { currentExpression = NORMAL; gazeX = gazeY = 0; moodStart = millis(); }
+  return true;
+}
+
+void saveServoConfig() {
+  robotPrefs.putInt("sv_ch", svCh);
+  robotPrefs.putInt("sv_min", svMin);
+  robotPrefs.putInt("sv_max", svMax);
+  robotPrefs.putInt("sv_ctr", svCtr);
+}
+
+void printRobotIdentity() {
+  out->println();
+  out->println("===== DEVICE IDENTITY =====");
+  out->print("ROBOT NAME : "); out->println(robotName);
+  out->print("ROBOT ID   : "); out->println(robotId);
+  out->print("FIRMWARE   : "); out->println(FIRMWARE);
+  out->print("PROFILE    : "); out->println(deviceProfile);
+  out->println("===========================");
+}
+
+void printMemoryStatus() {
+  out->println();
+  out->println("===== PERMANENT LOCAL MEMORY =====");
+  out->print("NVS NAMESPACE : "); out->println(PREF_NAMESPACE);
+  out->print("AUTO IDLE CFG : "); out->println(savedAutoIdle ? "ON" : "OFF");
+  out->print("AUTO GESTURE  : "); out->println(autoGesture ? "ON" : "OFF");
+  out->print("SSC BAUD      : "); out->println(sscBaud);
+  out->print("SERVO CH      : "); out->println(svCh);
+  out->print("SERVO LIMIT   : "); out->print(svMin); out->print(" - "); out->println(svMax);
+  out->print("SERVO CENTER  : "); out->println(svCtr);
+  out->println("LINK KEY      : TERSIMPAN (lihat: pairkey, hanya USB)");
+  out->println("==================================");
+}
+
+void printStatus() {
+  out->println();
+  out->println("===== STATUS =====");
+  out->print("MODE       : "); out->println(modeName());
+  out->print("EXPRESSION : "); out->println(EXPRESSION_NAMES[currentExpression]);
+  out->print("SERVO      : "); out->println(servoEnabled ? "ENABLED" : "DISABLED (stop darurat)");
+  out->print("  channel  : "); out->println(svCh);
+  out->print("  posisi   : "); out->println(svPos);
+  out->print("  batas    : "); out->print(svMin); out->print(" - "); out->println(svMax);
+  out->print("  gerakan  : "); out->println(gestureBusy() ? GESTURES[gestIdx].name : "-");
+  out->print("SSC        : "); out->print(sscStatusText());
+  out->print(" (baud "); out->print(sscBaud); out->print(", sent "); out->print(sscSent);
+  out->print(", ok "); out->print(sscOkCount); out->println(")");
+  out->println("==================");
+}
+
+// ==========================================
+// PROTOKOL @URMK
+// ==========================================
+#if ENABLE_WIFI
+bool wifiIsConnected() { return WiFi.status() == WL_CONNECTED; }
+String liveSsid() { return WiFi.SSID(); }
+String liveIp()   { return WiFi.localIP().toString(); }
+int    liveRssi() { return WiFi.RSSI(); }
+const char* wifiStateText() {
+  if (!wifiConfigured) return "NOT SET";
+  return wifiIsConnected() ? "CONNECTED" : "DISCONNECTED";
+}
+bool tcpClientAlive() {
+  int fd = tcpClient.fd();
+  if (fd < 0) return false;
+  uint8_t b;
+  int r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (r > 0) return true;
+  if (r == 0) return false;
+  return (errno == EWOULDBLOCK || errno == EAGAIN);
+}
+bool urmkAppConnected() { return serversStarted && wifiIsConnected() && tcpClientAlive(); }
+#else
+bool wifiIsConnected() { return false; }
+String liveSsid() { return "-"; }
+String liveIp()   { return "-"; }
+int    liveRssi() { return 0; }
+const char* wifiStateText() { return "DISABLED"; }
+bool urmkAppConnected() { return false; }
+#endif
+
+String buildInfoJson() {
+  String j = "{\"ok\":true,\"proto\":";
+  j += String(URMK_PROTO);
+  j += ",\"device\":\"narayan-humanoid-esp32\",\"robot_id\":\"";
+  j += robotId;
+  j += "\",\"name\":\"" + jsonEscape(robotName);
+  j += "\",\"fw\":\"" + String(FIRMWARE);
+  j += "\",\"profile\":\"" + jsonEscape(deviceProfile);
+  j += "\",\"auto_idle\":" + String(savedAutoIdle ? "true" : "false");
+  j += ",\"expression\":\"" + String(EXPRESSION_NAMES[currentExpression]);
+  j += "\",\"robot_mode\":\"" + String(modeName());
+  j += "\",\"uptime_s\":" + String((unsigned long)(millis() / 1000UL));
+  j += ",\"heap\":" + String((unsigned long)ESP.getFreeHeap());
+  j += ",\"channel\":\"" + String(channelName(currentChannel));
+  j += "\",\"servo\":{\"ch\":" + String(svCh);
+  j += ",\"pos\":" + String(svPos);
+  j += ",\"min\":" + String(svMin);
+  j += ",\"max\":" + String(svMax);
+  j += ",\"enabled\":" + String(servoEnabled ? "true" : "false");
+  j += ",\"ssc\":\"" + String(sscStatusText());
+  j += "\",\"baud\":" + String(sscBaud) + "}";
+#if ENABLE_WIFI
+  j += ",\"wifi\":{\"enabled\":true,\"configured\":" + String(wifiConfigured ? "true" : "false");
+  j += ",\"connected\":" + String(wifiIsConnected() ? "true" : "false");
+  if (wifiIsConnected()) {
+    j += ",\"ip\":\"" + WiFi.localIP().toString();
+    j += "\",\"rssi\":" + String(WiFi.RSSI());
+    j += ",\"tcp_port\":" + String(TCP_PORT);
+  }
+  j += "}";
+#else
+  j += ",\"wifi\":{\"enabled\":false}";
+#endif
+  j += "}";
+  return j;
+}
+
+void sendUrmk(const String& json) { out->print("@URMK "); out->println(json); }
+
+void urmkError(const char* code) {
+  String j = "{\"ok\":false,\"err\":\"";
+  j += code;
+  j += "\"}";
+  sendUrmk(j);
+}
+
+// urmk.auth <nonce_hex> -> HMAC-SHA256(link_key, "URMK1|<robot_id>|<nonce_hex>")
+void urmkAuth(String nonce) {
+  nonce.trim(); nonce.toLowerCase();
+  if (nonce.length() < 16 || nonce.length() > 64 || !isHexString(nonce)) { urmkError("bad_nonce"); return; }
+  if (millis() - lastAuth < 150) { urmkError("too_fast"); return; }
+  lastAuth = millis();
+
+  String msg = "URMK1|" + robotId + "|" + nonce;
+  uint8_t digest[32];
+  if (!hmacSha256(linkKey, 16, (const uint8_t*)msg.c_str(), msg.length(), digest)) { urmkError("crypto_fail"); return; }
+
+  String j = "{\"ok\":true,\"robot_id\":\"" + robotId + "\",\"nonce\":\"" + nonce;
+  j += "\",\"proof\":\"" + bytesToHex(digest, 32) + "\"}";
+  sendUrmk(j);
+}
+
+// ==========================================
+// WIFI
+// ==========================================
+#if ENABLE_WIFI
+void startWifiConnect() {
+  if (!wifiConfigured) return;
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  lastWifiTry = millis();
+}
+
+void startNetworkServers() {
+  tcpServer.begin();
+  udp.begin(UDP_PORT);
+  serversStarted = true;
+}
+
+void updateWifi() {
+  if (WiFi.status() != WL_CONNECTED && tcpClient.fd() >= 0) { tcpClient.stop(); tcpBuffer = ""; }
+  if (!wifiConfigured) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!serversStarted) startNetworkServers();
+  } else if (millis() - lastWifiTry > 15000UL) {
+    WiFi.disconnect();
+    startWifiConnect();
+  }
+}
+
+void enableTcpKeepAlive(WiFiClient& c) {
+  int fd = c.fd();
+  if (fd < 0) return;
+  int on = 1, idle = 5, intvl = 2, cnt = 3;
+  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+}
+
+void printWifiStatus() {
+  out->println("===== WIFI =====");
+  out->print("CONFIGURED : "); out->println(wifiConfigured ? "YES" : "NO");
+  if (wifiConfigured) { out->print("SSID       : "); out->println(wifiSsid); }
+  out->print("STATUS     : "); out->println(wifiIsConnected() ? "CONNECTED" : "NOT CONNECTED");
+  if (wifiIsConnected()) {
+    out->print("IP         : "); out->println(WiFi.localIP());
+    out->print("RSSI       : "); out->println(WiFi.RSSI());
+    out->print("TCP / UDP  : "); out->print(TCP_PORT); out->print(" / "); out->println(UDP_PORT);
+  }
+  out->print("APP URMK   : "); out->println(urmkAppConnected() ? "CONNECTED" : "DISCONNECTED");
+  out->println("================");
+}
+
+// setwifi <ssid>|<password>
+bool saveWifiCredentials(String arg) {
+  int sep = arg.indexOf('|');
+  if (sep < 1) return false;
+  String ssid = arg.substring(0, sep);
+  String pass = arg.substring(sep + 1);
+  ssid.trim();
+  if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 63) return false;
+  if (pass.length() > 0 && pass.length() < 8) return false;
+  if (robotPrefs.putString("wifi_ssid", ssid) == 0) return false;
+  robotPrefs.putString("wifi_pass", pass);
+  wifiSsid = ssid; wifiPass = pass; wifiConfigured = true;
+  startWifiConnect();
+  return true;
+}
+
+void clearWifiCredentials() {
+  robotPrefs.remove("wifi_ssid");
+  robotPrefs.remove("wifi_pass");
+  wifiSsid = ""; wifiPass = ""; wifiConfigured = false;
+  tcpClient.stop(); tcpBuffer = "";
+  WiFi.disconnect(true);
+}
+
+void handleUdpDiscovery() {
+  if (!serversStarted) return;
+  int size = udp.parsePacket();
+  if (size <= 0) return;
+  char buf[32];
+  int n = udp.read(buf, sizeof(buf) - 1);
+  if (n < 0) n = 0;
+  buf[n] = 0;
+  if (strncmp(buf, "URMK?", 5) == 0) {
+    currentChannel = CH_WIFI;
+    String j = buildInfoJson();
+    udp.beginPacket(udp.remoteIP(), udp.remotePort());
+    udp.print("@URMK ");
+    udp.print(j);
+    udp.endPacket();
+  }
+}
+
+void acceptTcp() {
+  WiFiClient nc = tcpServer.available();
+  if (!nc) return;
+  if (tcpClientAlive()) { nc.stop(); return; }     // satu aplikasi pada satu waktu
+  tcpClient = nc;
+  tcpBuffer = "";
+  tcpClient.setNoDelay(true);
+  enableTcpKeepAlive(tcpClient);
+}
+#endif
+
+// ==========================================
+// TAMPILAN WAJAH
+// ==========================================
+void showBootScreen() {
+  if (!oledReady) return;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(robotName.length() > 8 ? 1 : 2);
+  int16_t x1, y1; uint16_t tw, th;
+  display.getTextBounds(robotName.c_str(), 0, 0, &x1, &y1, &tw, &th);
+  int tx = (SCREEN_WIDTH - (int)tw) / 2;
+  if (tx < 0) tx = 0;
+  display.setCursor(tx, 5);
+  display.print(robotName);
+  display.setTextSize(1);
+  display.setCursor(33, 27); display.print("HUMANOID AI");
+  display.drawLine(12, 39, 116, 39, SSD1306_WHITE);
+  display.setCursor(30, 44); display.print(FIRMWARE);
+  display.setCursor(25, 55); display.print("SYSTEM READY");
+  display.display();
+}
+
+void eyeRect(int x, int y, int w, int h, int r) { display.fillRoundRect(x, y, w, h, r, SSD1306_WHITE); }
+void pupil(int cx, int cy, int r) { display.fillCircle(cx + gazeX, cy + gazeY, r, SSD1306_BLACK); }
+void thickLine(int x0, int y0, int x1, int y1) {
+  display.drawLine(x0, y0, x1, y1, SSD1306_WHITE);
+  display.drawLine(x0, y0 + 1, x1, y1 + 1, SSD1306_WHITE);
+}
+
+void drawFace() {
+  if (!oledReady) return;
+  const int LX = 20, RX = 73, EY = 8, EW = 35, EH = 30;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  switch (currentExpression) {
+    case NORMAL:
+      if (blinking) {
+        display.drawLine(LX, EY + 15, LX + EW, EY + 15, SSD1306_WHITE);
+        display.drawLine(RX, EY + 15, RX + EW, EY + 15, SSD1306_WHITE);
+      } else {
+        eyeRect(LX, EY, EW, EH, 11); eyeRect(RX, EY, EW, EH, 11);
+        pupil(LX + 17, EY + 15, 6); pupil(RX + 17, EY + 15, 6);
+      }
+      display.drawLine(54, 48, 74, 48, SSD1306_WHITE);
+      break;
+
+    case HAPPY:
+      thickLine(LX, EY + 26, LX + 17, EY + 6); thickLine(LX + 17, EY + 6, LX + 35, EY + 26);
+      thickLine(RX, EY + 26, RX + 17, EY + 6); thickLine(RX + 17, EY + 6, RX + 35, EY + 26);
+      display.drawLine(52, 44, 58, 50, SSD1306_WHITE);
+      display.drawLine(58, 50, 70, 50, SSD1306_WHITE);
+      display.drawLine(70, 50, 76, 44, SSD1306_WHITE);
+      break;
+
+    case SAD:
+      eyeRect(LX, EY + 10, EW, 22, 9); eyeRect(RX, EY + 10, EW, 22, 9);
+      pupil(LX + 17, EY + 21, 5); pupil(RX + 17, EY + 21, 5);
+      display.drawLine(LX, EY + 9, LX + EW, EY + 1, SSD1306_WHITE);
+      display.drawLine(RX, EY + 1, RX + EW, EY + 9, SSD1306_WHITE);
+      display.drawLine(52, 50, 58, 44, SSD1306_WHITE);
+      display.drawLine(58, 44, 70, 44, SSD1306_WHITE);
+      display.drawLine(70, 44, 76, 50, SSD1306_WHITE);
+      break;
+
+    case ANGRY:
+      eyeRect(LX, EY + 4, EW, EH - 2, 8); eyeRect(RX, EY + 4, EW, EH - 2, 8);
+      display.fillTriangle(LX - 1, EY + 3, LX + EW + 1, EY + 3, LX + EW + 1, EY + 19, SSD1306_BLACK);
+      display.fillTriangle(RX - 1, EY + 3, RX + EW + 1, EY + 3, RX - 1, EY + 19, SSD1306_BLACK);
+      pupil(LX + 17, EY + 24, 5); pupil(RX + 17, EY + 24, 5);
+      display.drawLine(52, 48, 58, 45, SSD1306_WHITE);
+      display.drawLine(58, 45, 64, 48, SSD1306_WHITE);
+      display.drawLine(64, 48, 70, 45, SSD1306_WHITE);
+      display.drawLine(70, 45, 76, 48, SSD1306_WHITE);
+      break;
+
+    case CURIOUS:
+      eyeRect(LX, EY, EW, EH, 11); eyeRect(RX, EY + 6, EW, EH - 6, 9);
+      pupil(LX + 17, EY + 15, 6); pupil(RX + 17, EY + 18, 5);
+      display.drawLine(RX, EY + 1, RX + EW, EY - 3, SSD1306_WHITE);
+      display.drawCircle(64, 48, 3, SSD1306_WHITE);
+      break;
+
+    case SLEEPY:
+      eyeRect(LX, EY, EW, EH, 11); eyeRect(RX, EY, EW, EH, 11);
+      display.fillRect(LX - 1, EY - 1, EW + 2, 17, SSD1306_BLACK);
+      display.fillRect(RX - 1, EY - 1, EW + 2, 17, SSD1306_BLACK);
+      display.drawLine(LX, EY + 16, LX + EW, EY + 16, SSD1306_WHITE);
+      display.drawLine(RX, EY + 16, RX + EW, EY + 16, SSD1306_WHITE);
+      pupil(LX + 17, EY + 24, 4); pupil(RX + 17, EY + 24, 4);
+      display.setTextSize(1); display.setCursor(112, 0); display.print("zZ");
+      display.drawLine(58, 48, 70, 48, SSD1306_WHITE);
+      break;
+
+    case THINKING: {
+      eyeRect(LX, EY, EW, EH, 11); eyeRect(RX, EY, EW, EH, 11);
+      display.fillCircle(LX + 25, EY + 8, 6, SSD1306_BLACK);
+      display.fillCircle(RX + 25, EY + 8, 6, SSD1306_BLACK);
+      for (int i = 0; i < 3; i++) display.fillCircle(54 + i * 10, 48, (i == thinkFrame % 3) ? 3 : 1, SSD1306_WHITE);
+      break;
+    }
+  }
+
+  // pesan singkat di bawah
+  if (millis() < msgUntil && msgText[0]) {
+    display.fillRect(0, 54, 128, 10, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setTextSize(1);
+    int w = strlen(msgText) * 6;
+    display.setCursor((128 - w) / 2 > 0 ? (128 - w) / 2 : 0, 55);
+    display.print(msgText);
+    display.setTextColor(SSD1306_WHITE);
+  }
+  display.display();
+}
+
+// ==========================================
+// PERINTAH
+// ==========================================
+void printHelp() {
+  out->println("FACE : normal happy sad angry curious sleepy think");
+  out->println("GAZE : lookleft lookright center idle");
+  out->println("INFO : identity memory status wifi");
+  out->println("URMK : urmk.hello | urmk.info | urmk.auth <nonce_hex>");
+  if (currentChannel == CH_USB) {
+    out->println("SERVO: servo <pos> | servo center | do <wave|nod|shake|sweep|peek|droop|think>");
+    out->println("       servoch <1-32> | servolimit <min> <max> | servocenter <pos>");
+    out->println("       servoon | servooff | autogesture on|off | mode ai|manual");
+    out->println("SSC  : sscbaud <4800..115200> (sisi ESP32) | group <n> [kali] | groupstop");
+    out->println("       ssc <teks mentah>   contoh: ssc #1P1500T500 (tanpa batas servolimit)");
+    out->println("RENAME: setname <nama> | setprofile <n> | setidle on|off");
+    out->println("WIFI : setwifi <ssid>|<password> , clearwifi");
+    out->println("LINK : pairkey , resetkey");
+  } else {
+    out->println("(servo & konfigurasi hanya lewat USB / PS4)");
+  }
+  out->println("HELP : help");
+}
+
+bool requireUsb() {
+  if (currentChannel == CH_USB) return true;
+  out->println("DENIED: USB ONLY");
+  return false;
+}
+
+void handleCommand(String command, Channel ch, Print* replyTo) {
+  out = replyTo;
+  currentChannel = ch;
+  command.trim();
+  if (command.length() == 0) return;
+
+  String lc = command; lc.toLowerCase();
+  String cmd = lc, argRaw = "";
+  int sp = command.indexOf(' ');
+  if (sp > 0) { cmd = lc.substring(0, sp); argRaw = command.substring(sp + 1); argRaw.trim(); }
+  String argLc = argRaw; argLc.toLowerCase();
+
+  // ---- URMK (semua jalur) ----
+  if (cmd == "urmk.hello" || cmd == "urmk.info") { sendUrmk(buildInfoJson()); return; }
+  if (cmd == "urmk.auth") { urmkAuth(argRaw); return; }
+
+  // ---- Wajah (semua jalur; dari WiFi hanya mengubah wajah, TIDAK menggerakkan servo) ----
+  for (int i = 0; i < 7; i++) {
+    if (cmd == EXPRESSION_NAMES[i]) {
+      setExpression((Expression)i, ch == CH_USB);
+      out->print("EXPR: "); out->println(EXPRESSION_NAMES[i]);
+      return;
+    }
+  }
+  if (cmd == "lookleft")  { gazeX = -8; gazeY = 0; gazeHoldUntil = millis() + 5000; out->println("GAZE: LEFT"); return; }
+  if (cmd == "lookright") { gazeX = 8;  gazeY = 0; gazeHoldUntil = millis() + 5000; out->println("GAZE: RIGHT"); return; }
+  if (cmd == "center")    { gazeX = 0;  gazeY = 0; gazeHoldUntil = millis() + 5000; out->println("GAZE: CENTER"); return; }
+  if (cmd == "idle")      { gazeHoldUntil = 0; out->println("GAZE: AUTO"); return; }
+
+  if (cmd == "help" || cmd == "?") { printHelp(); return; }
+  if (cmd == "identity") { printRobotIdentity(); return; }
+  if (cmd == "status")   { printStatus(); return; }
+#if ENABLE_WIFI
+  if (cmd == "wifi")     { printWifiStatus(); return; }
+#else
+  if (cmd == "wifi")     { out->println("WIFI DISABLED"); return; }
+#endif
+
+  // ---- Selebihnya: USB saja ----
+  if (!requireUsb()) return;
+
+  if (cmd == "memory") { printMemoryStatus(); return; }
+
+  // servo <pos> | servo center
+  if (cmd == "servo") {
+    if (!servoEnabled) { out->println("SERVO DISABLED (ketik: servoon)"); return; }
+    stopGesture();
+    if (argLc == "center") { sscMove(svCtr, 600); out->println("SERVO: CENTER"); return; }
+    int pos = argRaw.toInt();
+    if (pos < 500 || pos > 2500) { out->println("ERROR: posisi 500-2500"); return; }
+    if (pos < svMin || pos > svMax) { out->print("DIBATASI ke "); out->print(svMin); out->print("-"); out->println(svMax); }
+    lastSscSend = 0;
+    sscMove(pos, 500);
+    out->print("SERVO: "); out->println(svPos);
+    return;
+  }
+
+  if (cmd == "do") {
+    int g = findGesture(argLc);
+    if (g < 0) { out->println("GESTURE: wave nod shake sweep peek droop think"); return; }
+    if (!servoEnabled) { out->println("SERVO DISABLED (ketik: servoon)"); return; }
+    startGesture(g);
+    out->print("DO: "); out->println(argLc);
+    return;
+  }
+
+  if (cmd == "servoch") {
+    int c = argRaw.toInt();
+    if (c < 1 || c > 32) { out->println("ERROR: channel 1-32"); return; }
+    svCh = c; saveServoConfig();
+    out->print("SERVO CH = "); out->println(svCh);
+    return;
+  }
+
+  if (cmd == "servolimit") {
+    int sp2 = argRaw.indexOf(' ');
+    if (sp2 < 1) { out->println("FORMAT: servolimit <min> <max>"); return; }
+    int mn = argRaw.substring(0, sp2).toInt();
+    int mx = argRaw.substring(sp2 + 1).toInt();
+    if (mn < 500 || mx > 2500 || mn >= mx) { out->println("ERROR: 500 <= min < max <= 2500"); return; }
+    svMin = mn; svMax = mx;
+    svCtr = constrain(svCtr, svMin, svMax);
+    saveServoConfig();
+    out->print("LIMIT = "); out->print(svMin); out->print(" - "); out->print(svMax);
+    out->print("  CENTER = "); out->println(svCtr);
+    return;
+  }
+
+  if (cmd == "servocenter") {
+    int p = argRaw.toInt();
+    if (p < svMin || p > svMax) { out->println("ERROR: di luar batas servolimit"); return; }
+    svCtr = p; saveServoConfig();
+    out->print("CENTER = "); out->println(svCtr);
+    return;
+  }
+
+  if (cmd == "servooff") { stopGesture(); servoEnabled = false; out->println("SERVO DISABLED (servo menahan posisi; daya tidak terputus)"); return; }
+  if (cmd == "servoon")  { servoEnabled = true; out->println("SERVO ENABLED"); return; }
+
+  if (cmd == "autogesture") {
+    if (argLc == "on" || argLc == "off") {
+      autoGesture = (argLc == "on");
+      robotPrefs.putBool("auto_gest", autoGesture);
+      out->print("AUTO GESTURE: "); out->println(autoGesture ? "ON" : "OFF");
+    } else out->println("FORMAT: autogesture on|off");
+    return;
+  }
+
+  if (cmd == "mode") {
+    if (argLc == "ai") setMode(MODE_AI);
+    else if (argLc == "manual") setMode(MODE_MANUAL);
+    else { out->println("FORMAT: mode ai|manual"); return; }
+    out->print("MODE: "); out->println(modeName());
+    return;
+  }
+
+  if (cmd == "sscbaud") {
+    long b = argRaw.toInt();
+    if (b == 4800 || b == 9600 || b == 19200 || b == 38400 || b == 57600 || b == 115200) {
+      sscBaud = (uint32_t)b;
+      robotPrefs.putUInt("ssc_baud", sscBaud);
+      sscBegin();
+      out->print("SSC BAUD (sisi ESP32) = "); out->println(sscBaud);
+      out->println("Catatan: baud controller diubah lewat software PC (Setting > Hardware).");
+    } else out->println("ERROR: 4800 9600 19200 38400 57600 115200");
+    return;
+  }
+
+  if (cmd == "group") {
+    int sp2 = argRaw.indexOf(' ');
+    int g = argRaw.toInt();
+    int times = (sp2 > 0) ? argRaw.substring(sp2 + 1).toInt() : 1;
+    if (g < 0 || g > 254 || times < 0 || times > 254) { out->println("FORMAT: group <0-254> [kali 0-254]"); return; }
+    if (!servoEnabled) { out->println("SERVO DISABLED"); return; }
+    Serial2.print("G"); Serial2.print(g); Serial2.print("F"); Serial2.print(times); Serial2.print("\r\n");
+    sscSent++; lastSscSend = millis();
+    out->print("GROUP "); out->print(g); out->print(" x"); out->println(times);
+    return;
+  }
+  if (cmd == "groupstop") { Serial2.print("~ST"); out->println("GROUP STOP"); return; }
+
+  if (cmd == "ssc") {
+    if (argRaw.length() == 0 || argRaw.length() > 440) { out->println("FORMAT: ssc <teks> (maks 440 karakter)"); return; }
+    if (!servoEnabled && argRaw[0] != '~') { out->println("SERVO DISABLED (ketik: servoon)"); return; }
+    Serial2.print(argRaw); Serial2.print("\r\n");
+    sscSent++; lastSscSend = millis();
+    out->print("SSC >> "); out->println(argRaw);
+    return;
+  }
+
+  if (cmd == "setname") {
+    if (saveRobotName(argRaw)) { out->print("NAME SAVED: "); out->println(robotName); }
+    else out->println("ERROR: nama 1-16 karakter ASCII");
+    return;
+  }
+  if (cmd == "setprofile") {
+    if (saveDeviceProfile(argRaw)) { out->print("PROFILE SAVED: "); out->println(deviceProfile); }
+    else out->println("ERROR: profil a-z 0-9 _ - (maks 16)");
+    return;
+  }
+  if (cmd == "setidle") {
+    if (argLc == "on" || argLc == "off") { saveAutoIdleSetting(argLc == "on"); out->print("AUTO IDLE: "); out->println(savedAutoIdle ? "ON" : "OFF"); }
+    else out->println("FORMAT: setidle on|off");
+    return;
+  }
+
+#if ENABLE_WIFI
+  if (cmd == "setwifi") {
+    if (saveWifiCredentials(argRaw)) out->println("WIFI SAVED, menyambung...");
+    else out->println("FORMAT: setwifi <ssid>|<password> (password kosong atau 8-63 karakter)");
+    return;
+  }
+  if (cmd == "clearwifi") { clearWifiCredentials(); out->println("WIFI CLEARED"); return; }
+#endif
+
+  if (cmd == "pairkey") {
+    out->print("ROBOT ID : "); out->println(robotId);
+    out->print("LINK KEY : "); out->println(linkKeyHex);
+    out->println("Rahasia! Masukkan ke aplikasi URMK, jangan dibagikan.");
+    return;
+  }
+  if (cmd == "resetkey") {
+    generateLinkKey();
+    out->println("LINK KEY BARU DIBUAT. Pasangkan ulang aplikasi (pairkey).");
+    return;
+  }
+
+  out->println("UNKNOWN COMMAND (ketik: help)");
+}
+
+void feedLine(String& buffer, char c, Channel ch, Print* replyTo) {
+  if (c == '\r') return;
+  if (c == '\n') {
+    String line = buffer;
+    buffer = "";
+    handleCommand(line, ch, replyTo);
+    return;
+  }
+  if (buffer.length() < LINE_MAX_LEN) buffer += c;
+  else buffer = "";
+}
+
+void processSerial() {
+  while (Serial.available()) feedLine(usbBuffer, (char)Serial.read(), CH_USB, &Serial);
+
+#if ENABLE_WIFI
+  if (serversStarted) {
+    acceptTcp();
+    if (tcpClient.fd() >= 0) {
+      if (tcpClientAlive()) {
+        while (tcpClient.available()) feedLine(tcpBuffer, (char)tcpClient.read(), CH_WIFI, &tcpClient);
+      } else {
+        tcpClient.stop();
+        tcpBuffer = "";
+      }
+    }
+    handleUdpDiscovery();
+  }
+#endif
+  currentChannel = CH_USB;
+  out = &Serial;
+}
+
+// ==========================================
+// ANIMASI WAJAH + IDLE
+// ==========================================
+void updateAnimation() {
+  unsigned long now = millis();
+
+  if (!blinking && now - lastBlink > nextBlink) { blinking = true; blinkStart = now; }
+  if (blinking && now - blinkStart > 140) {
+    blinking = false;
+    lastBlink = now;
+    nextBlink = 2500 + random(0, 3500);
+  }
+
+  if (autoIdle && now >= gazeHoldUntil && now - lastGaze > 1800) {
+    gazeX = random(-6, 7);
+    gazeY = random(-3, 4);
+    lastGaze = now;
+  }
+
+  thinkFrame = (now / 300) % 4;
+
+  // ekspresi kembali normal setelah beberapa detik
+  if (autoIdle && currentExpression != NORMAL && now - moodStart > 7000) {
+    currentExpression = NORMAL;
+    if (robotMode == MODE_AI && autoGesture && servoEnabled && !gestureBusy()) sscMove(svCtr, 700);
+  }
+
+  // gerakan kecil sesekali agar terlihat "hidup" (hanya mode AI)
+  if (robotMode == MODE_AI && autoIdle && autoGesture && servoEnabled &&
+      !gestureBusy() && now >= nextIdleMove) {
+    startGesture(findGesture("idle"));
+    nextIdleMove = now + random(12000, 25000);
+  }
+}
+
+// ==========================================
+// PS4 (Bluepad32) + MENU
+// ==========================================
+#if ENABLE_PS4
+
+#define DEADZONE    100
+#define MENU_MASK   MISC_BUTTON_HOME   // tombol OPTIONS. Bila tidak bereaksi, lihat log "MISC: 0x...."
+#define SHARE_MASK  MISC_BUTTON_BACK   // tombol SHARE
+
+#define B_X        (1 << 0)
+#define B_CIRCLE   (1 << 1)
+#define B_SQUARE   (1 << 2)
+#define B_TRIANGLE (1 << 3)
+#define B_L1       (1 << 4)
+#define B_R1       (1 << 5)
+#define B_UP       (1 << 6)
+#define B_DOWN     (1 << 7)
+#define B_MENU     (1 << 8)
+#define B_SHARE    (1 << 9)
+
+ControllerPtr myControllers[BP32_MAX_GAMEPADS];
+bool hadController = false;
+uint32_t prevButtons = 0;
+uint16_t lastMisc = 0;
+unsigned long lastManualSend = 0;
+
+enum MenuState { MENU_CLOSED, MENU_MAIN, MENU_GESTURE, MENU_STATUS, MENU_IDENTITY, MENU_CONTROLS, MENU_VERSION };
+MenuState menuState = MENU_CLOSED;
+int menuCursor = 0;
+int identityPage = 0, controlsPage = 0;
+
+const char* mainItems[] = {"AI MODE", "MANUAL MODE", "TEST GERAKAN", "STATUS SERVO", "IDENTITAS ROBOT", "FUNGSI TOMBOL", "VERSI PROGRAM"};
+const int MAIN_COUNT = 7;
+
+void onConnectedController(ControllerPtr ctl) {
+  for (int i = 0; i < BP32_MAX_GAMEPADS; i++) {
+    if (myControllers[i] == nullptr) { myControllers[i] = ctl; Serial.println("PS4 CONNECTED"); return; }
+  }
+}
+
+void onDisconnectedController(ControllerPtr ctl) {
+  for (int i = 0; i < BP32_MAX_GAMEPADS; i++) {
+    if (myControllers[i] == ctl) { myControllers[i] = nullptr; Serial.println("PS4 DISCONNECTED"); return; }
+  }
+}
+
+ControllerPtr getController() {
+  for (int i = 0; i < BP32_MAX_GAMEPADS; i++)
+    if (myControllers[i] && myControllers[i]->isConnected()) return myControllers[i];
+  return nullptr;
+}
+
+uint32_t readButtons(ControllerPtr ctl) {
+  uint32_t m = 0;
+  if (ctl->a()) m |= B_X;
+  if (ctl->b()) m |= B_CIRCLE;
+  if (ctl->x()) m |= B_SQUARE;
+  if (ctl->y()) m |= B_TRIANGLE;
+  if (ctl->l1()) m |= B_L1;
+  if (ctl->r1()) m |= B_R1;
+  uint8_t d = ctl->dpad();
+  if (d & DPAD_UP)   m |= B_UP;
+  if (d & DPAD_DOWN) m |= B_DOWN;
+  uint16_t misc = ctl->miscButtons();
+  if (misc != lastMisc) { if (misc) Serial.printf("MISC: 0x%04X\n", misc); lastMisc = misc; }
+  if (misc & MENU_MASK)  m |= B_MENU;
+  if (misc & SHARE_MASK) m |= B_SHARE;
+  return m;
+}
+
+void emergencyToggle() {
+  if (servoEnabled) {
+    stopGesture();
+    servoEnabled = false;
+    Serial2.print("~ST");
+    setMsg("SERVO STOP");
+    Serial.println("EMERGENCY: servo output dihentikan (SHARE lagi untuk aktif)");
+  } else {
+    servoEnabled = true;
+    setMsg("SERVO AKTIF");
+  }
+}
+
+void manualServo(int x) {
+  if (!servoEnabled || gestureBusy()) return;
+  int target;
+  if (abs(x) < DEADZONE) {
+    target = svCtr;
+  } else {
+    int sgn = x > 0 ? 1 : -1;
+    int mag = constrain(abs(x) - DEADZONE, 0, 512 - DEADZONE);
+    int span = (sgn > 0) ? (svMax - svCtr) : (svCtr - svMin);
+    target = svCtr + sgn * map(mag, 0, 512 - DEADZONE, 0, span);
+  }
+  target = constrain(target, svMin, svMax);
+  if (abs(target - svPos) >= 6 && millis() - lastManualSend >= 60) {
+    int t = constrain(abs(target - svPos) / 2, 100, 600);
+    if (sscMove(target, t)) lastManualSend = millis();
+  }
+}
+
+void closeMenu() { menuState = MENU_CLOSED; }
+
+void menuHandle(uint32_t pressed) {
+  if (pressed & (B_SQUARE | B_MENU)) {
+    if (menuState == MENU_MAIN) closeMenu();
+    else { menuState = MENU_MAIN; }
+    return;
+  }
+
+  if (menuState == MENU_IDENTITY) {
+    if (pressed & (B_UP | B_DOWN)) identityPage = (identityPage + 1) % 2;
+    return;
+  }
+  if (menuState == MENU_CONTROLS) {
+    if (pressed & (B_UP | B_DOWN)) controlsPage = (controlsPage + 1) % 2;
+    return;
+  }
+  if (menuState == MENU_STATUS || menuState == MENU_VERSION) return;
+
+  int count = (menuState == MENU_MAIN) ? MAIN_COUNT : GESTURE_MENU_COUNT;
+  if (pressed & B_UP)   menuCursor = (menuCursor + count - 1) % count;
+  if (pressed & B_DOWN) menuCursor = (menuCursor + 1) % count;
+  if (!(pressed & B_X)) return;
+
+  if (menuState == MENU_MAIN) {
+    switch (menuCursor) {
+      case 0: setMode(MODE_AI);     closeMenu(); break;
+      case 1: setMode(MODE_MANUAL); closeMenu(); break;
+      case 2: menuState = MENU_GESTURE; menuCursor = 0; break;
+      case 3: menuState = MENU_STATUS; break;
+      case 4: menuState = MENU_IDENTITY; identityPage = 0; break;
+      case 5: menuState = MENU_CONTROLS; controlsPage = 0; break;
+      case 6: menuState = MENU_VERSION; break;
+    }
+  } else if (menuState == MENU_GESTURE) {
+    if (servoEnabled) { startGesture(menuCursor); setMsg(gestureMenuItems[menuCursor]); }
+    else setMsg("SERVO STOP");
+    closeMenu();
+  }
+}
+
+void processController(ControllerPtr ctl) {
+  uint32_t now = readButtons(ctl);
+  uint32_t pressed = now & ~prevButtons;
+  prevButtons = now;
+
+  if (pressed & B_SHARE) { emergencyToggle(); return; }
+
+  if (menuState != MENU_CLOSED) { menuHandle(pressed); return; }
+  if (pressed & B_MENU) { menuState = MENU_MAIN; menuCursor = 0; return; }
+
+  if (robotMode == MODE_AI) {
+    // Mode AI: tombol hanya mengganti ekspresi (+ gerakan terkait)
+    if (pressed & B_X)        setExpression(HAPPY, true);
+    if (pressed & B_CIRCLE)   setExpression(SAD, true);
+    if (pressed & B_SQUARE)   setExpression(ANGRY, true);
+    if (pressed & B_TRIANGLE) setExpression(CURIOUS, true);
+    if (pressed & B_L1)       setExpression(SLEEPY, true);
+    if (pressed & B_R1)       setExpression(THINKING, true);
+  } else {
+    // Mode MANUAL: stik kiri = servo, tombol = gerakan
+    if (pressed & B_X)        { stopGesture(); sscMove(svCtr, 500); }
+    if (pressed & B_CIRCLE)   startGesture(findGesture("wave"));
+    if (pressed & B_SQUARE)   startGesture(findGesture("nod"));
+    if (pressed & B_TRIANGLE) startGesture(findGesture("shake"));
+    if (pressed & B_L1)       startGesture(findGesture("sweep"));
+    if (pressed & B_R1)       startGesture(findGesture("peek"));
+    manualServo(ctl->axisX());
+  }
+}
+
+// ---------- tampilan menu ----------
+void drawHeader(const char* title) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.print(title);
+  display.drawLine(0, 9, 127, 9, SSD1306_WHITE);
+}
+
+void drawLV(int y, const char* label, const String& value) {
+  display.setCursor(0, y);
+  display.print(label);
+  display.setCursor(48, y);
+  String v = value;
+  if (v.length() > 13) v = v.substring(0, 13);
+  display.print(v);
+}
+
+void drawList(const char* title, const char* const* items, int count, int cursor) {
+  drawHeader(title);
+  int first = cursor - 2;
+  if (first > count - 5) first = count - 5;
+  if (first < 0) first = 0;
+  for (int i = 0; i < 5 && first + i < count; i++) {
+    int y = 13 + i * 10;
+    if (first + i == cursor) { display.fillRect(0, y - 1, 128, 10, SSD1306_WHITE); display.setTextColor(SSD1306_BLACK); }
+    else display.setTextColor(SSD1306_WHITE);
+    display.setCursor(4, y);
+    display.print(items[first + i]);
+  }
+  display.setTextColor(SSD1306_WHITE);
+  display.display();
+}
+
+void drawMenu() {
+  if (!oledReady) return;
+  switch (menuState) {
+    case MENU_MAIN:    drawList("MENU", mainItems, MAIN_COUNT, menuCursor); break;
+    case MENU_GESTURE: drawList("TEST GERAKAN", gestureMenuItems, GESTURE_MENU_COUNT, menuCursor); break;
+
+    case MENU_STATUS:
+      drawHeader("STATUS SERVO");
+      drawLV(13, "MODE",   modeName());
+      drawLV(22, "SERVO",  String("CH") + svCh + (servoEnabled ? " ON" : " STOP"));
+      drawLV(31, "POSISI", String(svPos));
+      drawLV(40, "BATAS",  String(svMin) + "-" + svMax);
+      drawLV(49, "SSC",    String(sscStatusText()));
+      display.display();
+      break;
+
+    case MENU_IDENTITY:
+      drawHeader(identityPage == 0 ? "IDENTITAS 1/2" : "KONEKSI 2/2");
+      if (identityPage == 0) {
+        drawLV(13, "NAMA", robotName);
+        drawLV(22, "ID",   robotId);
+        drawLV(31, "FW",   String(FIRMWARE));
+        drawLV(40, "PROFIL", deviceProfile);
+        drawLV(49, "SSC BAUD", String(sscBaud));
+      } else {
+        drawLV(13, "WIFI", String(wifiStateText()));
+        drawLV(22, "SSID", wifiIsConnected() ? liveSsid() : String("-"));
+        drawLV(31, "IP",   wifiIsConnected() ? liveIp() : String("-"));
+        drawLV(40, "RSSI", wifiIsConnected() ? String(liveRssi()) + " dBm" : String("-"));
+        drawLV(49, "URMK", urmkAppConnected() ? "CONNECTED" : "DISCONNECTED");
+      }
+      display.display();
+      break;
+
+    case MENU_CONTROLS:
+      drawHeader(controlsPage == 0 ? "TOMBOL AI 1/2" : "TOMBOL MANUAL 2/2");
+      display.setCursor(0, 13);
+      if (controlsPage == 0) {
+        display.println("X   : happy");
+        display.println("O   : sad");
+        display.println("[]  : angry");
+        display.println("TRI : curious");
+        display.println("L1/R1: sleepy/think");
+      } else {
+        display.println("Stik kiri: servo");
+        display.println("X: tengah  O: wave");
+        display.println("[]: nod  TRI: shake");
+        display.println("L1: sweep R1: peek");
+        display.println("SHARE: STOP darurat");
+      }
+      display.display();
+      break;
+
+    case MENU_VERSION:
+      drawHeader("VERSI PROGRAM");
+      display.setCursor(0, 16); display.println(robotName);
+      display.println(FIRMWARE);
+      display.println("Servo: RTRobot SSC");
+      display.print("Dev: VOLIOFUN");
+      display.display();
+      break;
+
+    default: break;
+  }
+}
+#endif  // ENABLE_PS4
+
+// ==========================================
+// SETUP & LOOP
+// ==========================================
+void setup() {
+  Serial.setRxBufferSize(1024);   // baris panjang dari aplikasi PC (harus sebelum begin)
+  Serial.begin(115200);
+  delay(300);
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setClock(400000);          // OLED lebih cepat -> loop tidak lama tertahan
+  oledReady = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
+  if (!oledReady) Serial.println("OLED TIDAK DITEMUKAN (program tetap jalan)");
+
+  loadRobotIdentity();
+  sscBegin();
+  randomSeed(esp_random());
+
+#if ENABLE_PS4
+  BP32.setup(&onConnectedController, &onDisconnectedController);
+#endif
+
+#if ENABLE_WIFI
+  if (wifiConfigured) startWifiConnect();
+#endif
+
+  showBootScreen();
+  delay(1800);
+
+  currentExpression = HAPPY;
+  moodStart = millis();
+  lastBlink = millis();
+  nextIdleMove = millis() + 15000;
+
+  // posisi awal: tengah (SSC juga default 1500)
+  sscMove(svCtr, 800);
+
+  Serial.println();
+  Serial.println("NARAYAN HUMANOID READY");
+  Serial.print("ROBOT: "); Serial.print(robotName); Serial.print("  ID: "); Serial.println(robotId);
+  Serial.print("SSC  : baud "); Serial.print(sscBaud); Serial.print(", servo ch "); Serial.print(svCh);
+  Serial.print(", batas "); Serial.print(svMin); Serial.print("-"); Serial.println(svMax);
+  Serial.println("Ketik 'help' untuk daftar perintah.");
+}
+
+void loop() {
+  processSerial();
+#if ENABLE_WIFI
+  updateWifi();
+#endif
+  sscPoll();
+  updateGesture();
+  updateAnimation();
+
+#if ENABLE_PS4
+  BP32.update();
+  ControllerPtr ctl = getController();
+  if (ctl != nullptr) {
+    hadController = true;
+    if (ctl->hasData()) processController(ctl);
+  } else if (hadController) {
+    // PS4 putus: kembali ke mode AI, tutup menu, servo tidak digerakkan tiba-tiba
+    hadController = false;
+    prevButtons = 0;
+    menuState = MENU_CLOSED;
+    if (robotMode != MODE_AI) setMode(MODE_AI);
+    setMsg("PS4 TERPUTUS");
+  }
+#endif
+
+  if (millis() - lastDisplay >= 100) {
+    lastDisplay = millis();
+#if ENABLE_PS4
+    if (menuState != MENU_CLOSED) drawMenu();
+    else
+#endif
+    drawFace();
+  }
+}

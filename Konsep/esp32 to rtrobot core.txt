@@ -1,0 +1,7 @@
+catatan kecil supaya tidak perlu mengulang dari nol:
+
+Baud rate: 115200
+Pin: RX=16, TX=17 (UART2)
+Format: #<ch>P<pulse>T<waktu>\r\n
+GND ESP32 dan controller harus common
+Daya servo dari terminal biru
