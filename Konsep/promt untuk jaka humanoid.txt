@@ -1,20 +1,21 @@
-
-NARAYAN HUMANOID READY
-ROBOT: NARAYAN  ID: NR-2C28CED8CBB0
-SSC  : baud 115200, servo ch 1, batas 1000-2000
-Ketik 'help' untuk daftar perintah.
-FACE : normal happy sad angry curious sleepy think
+FACE : normal mikir maaf kedip ngantuk senang kaget tidur makasih marah
 GAZE : lookleft lookright center idle
-INFO : identity memory status wifi
+INFO : identity memory status health wifi
 URMK : urmk.hello | urmk.info | urmk.auth <nonce_hex>
 SERVO: servo <pos> | servo center | do <wave|nod|shake|sweep|peek|droop|think>
        servoch <1-32> | servolimit <min> <max> | servocenter <pos>
-       servoon | servooff | autogesture on|off | mode ai|manual
+       servoon | servooff | emergencyreset | autogesture on|off | mode ai|manual
 SSC  : sscbaud <4800..115200> (sisi ESP32) | group <n> [kali] | groupstop
-       ssc <teks mentah>   contoh: ssc #1P1500T500
+       ssc <batch aman> contoh: ssc #1P1500T500#2P1500T500 (ikut batas servolimit)
 RENAME: setname <nama> | setprofile <n> | setidle on|off
 WIFI : setwifi <ssid>|<password> , clearwifi
 LINK : pairkey , resetkey
+IMU  : imu | imustatus | imucal (robot harus DIAM) | imuclear
+PERSONALITY: personality on | personality off | personality status
+SOUND: beep | talk (pola nada buzzer, bukan suara manusia)
+GNSS : gps | gpssave <nama> | gpslist | gpslock <radius_m> | gpsunlock
+JAM  : time | hourly on|off | prayer on|off (WIB, NTP + koordinat GNSS)
+HEALTH: health (monitor kondisi sistem, read-only) | EMOTION: event ekspresi otomatis v1.8.1
 HELP : help
 
 
@@ -26,9 +27,9 @@ python narayan_humanoid_app.py
 
 =========================================
 
+ollama run qwen2.5:1.5b
 
-
-
+=================================
 
 py -3 narayan_humanoid_brain --robot 192.168.1.10 --otak ollama --model qwen2.5:1.5b
 
